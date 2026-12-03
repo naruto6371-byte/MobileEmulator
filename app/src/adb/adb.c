@@ -410,6 +410,46 @@ sc_adb_connect(struct sc_intr *intr, const char *ip_port, unsigned flags) {
     return ok;
 }
 
+// Discover only TLS connect services, never pairing or legacy services.
+bool
+sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
+                    unsigned flags) {
+    const char *const argv[] = SC_ADB_COMMAND("mdns", "services");
+    sc_pipe pout;
+    sc_pid pid = sc_adb_execute_p(argv, flags, &pout);
+    if (pid == SC_PROCESS_NONE) {
+        return false;
+    }
+    char buf[16384];
+    ssize_t r = sc_pipe_read_all_intr(intr, pid, pout, buf, sizeof(buf) - 1);
+    sc_pipe_close(pout);
+    if (!process_check_success_intr(intr, pid, "adb mdns services", flags)
+            || r < 0 || (size_t) r == sizeof(buf) - 1) {
+        return false;
+    }
+    buf[r] = '\0';
+    bool connected = false;
+    char *line = buf;
+    while (*line) {
+        char *end = strchr(line, '\n');
+        if (end) *end = '\0';
+        char name[256], type[128], endpoint[256];
+        if (sscanf(line, "%255s %127s %255s", name, type, endpoint) == 3
+                && (!strcmp(type, "_adb-tls-connect._tcp")
+                    || !strcmp(type, "_adb-tls-connect._tcp."))
+                && !strncmp(name, "adb-", 4)
+                && (!identity || (!strncmp(name + 4, identity, strlen(identity))
+                    && name[4 + strlen(identity)] == '-'))) {
+            if (sc_adb_connect(intr, endpoint, flags)) {
+                connected = true;
+            }
+        }
+        if (!end) break;
+        line = end + 1;
+    }
+    return connected;
+}
+
 bool
 sc_adb_disconnect(struct sc_intr *intr, const char *ip_port, unsigned flags) {
     assert(ip_port);

@@ -42,8 +42,11 @@ find_transport(const char *identity, bool usb, char **out_identity, bool *ambigu
         return NULL;
     }
     struct sc_vec_adb_devices devices = SC_VECTOR_INITIALIZER;
-    if (sc_adb_start_server(&intr, SC_ADB_SILENT)
-            && sc_adb_list_devices(&intr, SC_ADB_SILENT, &devices)) {
+    bool started = sc_adb_start_server(&intr, SC_ADB_SILENT);
+    if (started && !usb) {
+        sc_adb_mdns_connect(&intr, identity, SC_ADB_SILENT);
+    }
+    if (started && sc_adb_list_devices(&intr, SC_ADB_SILENT, &devices)) {
         for (size_t i = 0; i < devices.size; ++i) {
             struct sc_adb_device *d = &devices.data[i];
             enum sc_adb_device_type type = sc_adb_device_get_type(d->serial);
@@ -51,8 +54,9 @@ find_transport(const char *identity, bool usb, char **out_identity, bool *ambigu
                     || strcmp(d->state, "device")) {
                 continue;
             }
-            // Do not select legacy unencrypted TCP/IP endpoints.
-            if (!usb && !strstr(d->serial, "adb-tls-connect")) {
+            // At startup require a TLS service name. During reconnect,
+            // IP:port aliases are accepted only after hardware ID verification.
+            if (!usb && !identity && !strstr(d->serial, "adb-tls-connect")) {
                 continue;
             }
             char *id = sc_adb_getprop(&intr, d->serial, "ro.serialno",

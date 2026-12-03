@@ -89,6 +89,10 @@ sc_adb_tcpip(struct sc_intr *intr, const char *serial, uint16_t port,
 bool
 sc_adb_connect(struct sc_intr *intr, const char *ip_port, unsigned flags);
 
+bool
+sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
+                    unsigned flags);
+
 /**
  * Execute `adb disconnect [<ip_port>]`
  *
