@@ -264,6 +264,9 @@ struct sc_port_range {
 
 struct scrcpy_options {
     bool performance_reconnect;
+    bool performance_audio_buffer_explicit;
+    uint32_t adaptive_video_bit_rate_max; // 0 disables experimental ABR
+    const char *performance_identity;
     const char *serial;
     const char *crop;
     const char *record_filename;

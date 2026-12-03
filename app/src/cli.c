@@ -531,7 +531,8 @@ static const struct sc_option options[] = {
                 "displays).\n"
                 "For camera mirroring, the value is used to select the camera "
                 "source size instead.\n"
-                "Default is 0 (unlimited).",
+                "Default is 2560 for regular display mirroring, otherwise 0 "
+                "(unlimited). Use 0 to disable the limit.",
     },
     {
         .shortopt = 'M',
@@ -2552,6 +2553,7 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
                        const char *optstring, const struct option *longopts) {
     struct scrcpy_options *opts = &args->opts;
 
+    bool max_size_explicit = false;
     optind = 0; // reset to start from the first argument in tests
 
     int c;
@@ -2607,6 +2609,7 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
                 if (!parse_max_size(optarg, &opts->max_size)) {
                     return false;
                 }
+                max_size_explicit = true;
                 break;
             case 'M':
                 opts->mouse_input_mode = SC_MOUSE_INPUT_MODE_UHID_OR_AOA;
@@ -2872,6 +2875,7 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
                 opts->require_audio = true;
                 break;
             case OPT_AUDIO_BUFFER:
+                opts->performance_audio_buffer_explicit = true;
                 if (!parse_buffering_time(optarg, &opts->audio_buffer)) {
                     return false;
                 }
@@ -3573,6 +3577,15 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
             LOGE("OTG mode: could not sink to V4L2 device");
             return false;
         }
+    }
+
+    // Match the monitor width for normal display mirroring. Preserve explicit
+    // limits (including 0), camera, recording and virtual-display behavior.
+    if (!max_size_explicit && !opts->max_size && opts->video
+            && opts->video_playback && opts->window && !opts->record_filename
+            && !opts->new_display && !v4l2 && !otg && !opts->list
+            && opts->video_source == SC_VIDEO_SOURCE_DISPLAY) {
+        opts->max_size = 2560;
     }
 
     return true;

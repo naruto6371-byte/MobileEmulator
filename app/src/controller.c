@@ -1,6 +1,8 @@
 #include "controller.h"
 
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "util/log.h"
 
@@ -162,6 +164,15 @@ process_msg(struct sc_controller *controller,
 static int
 run_controller(void *data) {
     struct sc_controller *controller = data;
+
+    const char *priority = getenv("SCRCPY_INPUT_HIGH_PRIORITY");
+    if (priority && !strcmp(priority, "1")) {
+        if (sc_thread_set_priority(SC_THREAD_PRIORITY_HIGH)) {
+            LOGI("Experimental high controller thread priority");
+        } else {
+            LOGW("Controller priority hint rejected");
+        }
+    }
 
     bool error = false;
 

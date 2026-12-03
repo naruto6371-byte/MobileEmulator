@@ -275,6 +275,10 @@ execute_server(struct sc_server *server,
     if (params->video_bit_rate) {
         ADD_PARAM("video_bit_rate=%" PRIu32, params->video_bit_rate);
     }
+    if (params->adaptive_video_bit_rate_max) {
+        ADD_PARAM("adaptive_video_bit_rate_max=%" PRIu32,
+                  params->adaptive_video_bit_rate_max);
+    }
     if (!params->audio) {
         ADD_PARAM("audio=false");
     }

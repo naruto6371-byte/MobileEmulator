@@ -16,6 +16,11 @@
 
 static void
 sc_interop_d3d11va_reset(struct sc_interop *interop) {
+    struct sc_interop_d3d11va *d3d11va = DOWNCAST(interop);
+    if (d3d11va->texture_resource) {
+        ID3D11Resource_Release(d3d11va->texture_resource);
+        d3d11va->texture_resource = NULL;
+    }
     if (interop->texture) {
         SDL_DestroyTexture(interop->texture);
         interop->texture = NULL;
@@ -25,9 +30,7 @@ sc_interop_d3d11va_reset(struct sc_interop *interop) {
 static void
 sc_interop_d3d11va_destroy(struct sc_interop *interop) {
     struct sc_interop_d3d11va *d3d11va = DOWNCAST(interop);
-    if (interop->texture) {
-        SDL_DestroyTexture(interop->texture);
-    }
+    sc_interop_d3d11va_reset(interop);
     ID3D11DeviceContext_Release(d3d11va->device_ctx);
 }
 
@@ -70,8 +73,22 @@ sc_interop_d3d11va_create_texture(struct sc_interop_d3d11va *d3d11va,
         return false;
     }
 
+    SDL_PropertiesID texture_props = SDL_GetTextureProperties(texture);
+    ID3D11Resource *resource = texture_props
+        ? SDL_GetPointerProperty(texture_props,
+                                 SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER, NULL)
+        : NULL;
+    if (!resource) {
+        LOGE("D3D11VA: SDL did not expose its texture");
+        SDL_DestroyTexture(texture);
+        return false;
+    }
+    // Keep an explicit reference until reset, independently of SDL properties.
+    ID3D11Resource_AddRef(resource);
+    d3d11va->texture_resource = resource;
     d3d11va->interop.texture = texture;
     d3d11va->texture_size = size;
+    d3d11va->texture_colorspace = colorspace;
     LOGI("Texture (D3D11VA): %" PRIu16 "x%" PRIu16, size.width, size.height);
     return true;
 }
@@ -96,15 +113,15 @@ sc_interop_d3d11va_import(struct sc_interop *interop, const AVFrame *frame) {
 
     struct sc_size surface_size = {frames->width, frames->height};
 
+    SDL_Colorspace colorspace =
+        sc_interop_to_sdl_color_space(frame->colorspace, frame->color_range);
     if (!interop->texture
             || d3d11va->texture_size.width != surface_size.width
-            || d3d11va->texture_size.height != surface_size.height) {
+            || d3d11va->texture_size.height != surface_size.height
+            || d3d11va->texture_colorspace != colorspace) {
         // Incompatible texture, recreate it
         sc_interop_d3d11va_reset(interop);
 
-        SDL_Colorspace colorspace =
-            sc_interop_to_sdl_color_space(frame->colorspace,
-                                          frame->color_range);
         bool ok = sc_interop_d3d11va_create_texture(d3d11va, surface_size,
                                                     colorspace);
         if (!ok) {
@@ -112,20 +129,8 @@ sc_interop_d3d11va_import(struct sc_interop *interop, const AVFrame *frame) {
         }
     }
 
-    // The properties are owned by the texture
-    SDL_PropertiesID props = SDL_GetTextureProperties(interop->texture);
-    if (!props) {
-        LOGE("Could not get texture properties: %s", SDL_GetError());
-        return false;
-    }
-
-    ID3D11Resource *dst =
-        SDL_GetPointerProperty(props, SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER,
-                               NULL);
-    if (!dst) {
-        LOGE("D3D11VA: SDL did not expose its texture");
-        return false;
-    }
+    ID3D11Resource *dst = d3d11va->texture_resource;
+    assert(dst);
 
     // The decoded surface is a slice of a texture array
     ID3D11Resource *src = (ID3D11Resource *) frame->data[0];
@@ -133,8 +138,9 @@ sc_interop_d3d11va_import(struct sc_interop *interop, const AVFrame *frame) {
     assert(src);
 
     if (!SDL_FlushRenderer(d3d11va->renderer)) {
-        LOGD("Could not flush renderer before D3D11VA surface copy: %s",
+        LOGE("Could not flush renderer before D3D11VA surface copy: %s",
              SDL_GetError());
+        return false;
     }
 
     ID3D11DeviceContext_CopySubresourceRegion(d3d11va->device_ctx, dst,
@@ -195,6 +201,7 @@ sc_interop_d3d11va_new(SDL_Renderer *renderer) {
 
     d3d11va->renderer = renderer;
     d3d11va->device_ctx = device_ctx;
+    d3d11va->texture_resource = NULL;
 
     return d3d11va;
 }

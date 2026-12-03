@@ -406,16 +406,42 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
 // <https://bugzilla.libsdl.org/show_bug.cgi?id=2077>
 // <https://stackoverflow.com/a/40693139/1987178>
 static bool
+sc_screen_update_frame(struct sc_screen *screen);
+
+static bool
 event_watcher(void *data, SDL_Event *event) {
     struct sc_screen *screen = data;
     assert(screen->video);
 
-    if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
-            || event->type == SDL_EVENT_WINDOW_RESIZED) {
-        // In practice, it seems to always be called from the same thread in
-        // that specific case. Anyway, it's just a workaround.
+    if (!SDL_IsMainThread()) {
+        return true;
+    }
+    if (event->type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+            && event->type != SDL_EVENT_WINDOW_RESIZED
+            && event->type != SDL_EVENT_WINDOW_EXPOSED) {
+        return true;
+    }
+    if (event->window.windowID != SDL_GetWindowID(screen->window)
+            || screen->resize_watch_busy || !screen->window_shown) {
+        return true;
+    }
+    screen->resize_watch_busy = true;
+    if (event->type == SDL_EVENT_WINDOW_EXPOSED) {
+        if (event->window.data1 && !screen->flex_display
+                && !screen->disconnected) {
+            sc_mutex_lock(&screen->mutex);
+            bool pending = sc_frame_buffer_has_frame(&screen->fb);
+            sc_mutex_unlock(&screen->mutex);
+            if (pending) {
+                sc_screen_update_frame(screen);
+            } else {
+                sc_screen_render(screen, true);
+            }
+        }
+    } else {
         sc_screen_on_resize(screen, &event->window);
     }
+    screen->resize_watch_busy = false;
 
     return true;
 }
@@ -528,6 +554,13 @@ sc_screen_init(struct sc_screen *screen,
     screen->disconnect_started = false;
 
     screen->video = params->video;
+    screen->latency_stats = params->latency_stats;
+    screen->latency_samples = 0;
+    screen->latency_sum = 0;
+    screen->latency_max = 0;
+    if (screen->latency_stats) {
+        LOGI("PC latency stats enabled (packet received to render return)");
+    }
     screen->camera = params->camera;
     screen->window_aspect_ratio_lock = params->window_aspect_ratio_lock;
     screen->render_fit = params->render_fit;
@@ -545,6 +578,8 @@ sc_screen_init(struct sc_screen *screen,
     screen->req.start_fps_counter = params->start_fps_counter;
 
     screen->prevent_auto_resize = false;
+    screen->resize_watch_installed = false;
+    screen->resize_watch_busy = false;
 
     screen->resize_tracker.time = 0;
     screen->resize_tracker.size.width = 0;
@@ -713,6 +748,7 @@ sc_screen_init(struct sc_screen *screen,
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
     if (screen->video) {
         ok = SDL_AddEventWatch(event_watcher, screen);
+        screen->resize_watch_installed = ok;
         if (!ok) {
             LOGW("Could not add event watcher for continuous resizing: %s",
                  SDL_GetError());
@@ -812,8 +848,8 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
 
 void
 sc_screen_hide_window(struct sc_screen *screen) {
-    sc_sdl_hide_window(screen->window);
     screen->window_shown = false;
+    sc_sdl_hide_window(screen->window);
 }
 
 void
@@ -844,6 +880,11 @@ sc_screen_destroy(struct sc_screen *screen) {
     if (screen->disconnect_started) {
         sc_disconnect_destroy(&screen->disconnect);
     }
+#ifdef CONTINUOUS_RESIZING_WORKAROUND
+    if (screen->resize_watch_installed) {
+        SDL_RemoveEventWatch(event_watcher, screen);
+    }
+#endif
     sc_texture_destroy(&screen->tex);
     av_frame_free(&screen->frame);
 #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
@@ -988,12 +1029,41 @@ sc_screen_apply_frame(struct sc_screen *screen, bool can_resize) {
     }
 
     sc_screen_render(screen, false);
+    // This measures a PC-side interval, not actual scanout or input-to-photon.
+    // Skip paused frames, which may have been held for an arbitrary time.
+    if (screen->latency_stats && !screen->paused && frame->opaque_ref
+            && frame->opaque_ref->size == sizeof(sc_tick)) {
+        sc_tick received;
+        memcpy(&received, frame->opaque_ref->data, sizeof(received));
+        sc_tick elapsed = sc_tick_now() - received;
+        if (elapsed >= 0) {
+            screen->latency_sum += elapsed;
+            if (elapsed > screen->latency_max) {
+                screen->latency_max = elapsed;
+            }
+            if (++screen->latency_samples == 120) {
+                LOGI("PC receive-to-render-return (120 frames): avg %.2f ms, "
+                     "max %.2f ms", screen->latency_sum / 120000.0,
+                     screen->latency_max / 1000.0);
+                screen->latency_samples = 0;
+                screen->latency_sum = 0;
+                screen->latency_max = 0;
+            }
+        }
+    }
     return true;
 }
 
 static bool
 sc_screen_update_frame(struct sc_screen *screen) {
     assert(screen->video);
+
+    sc_mutex_lock(&screen->mutex);
+    bool pending = sc_frame_buffer_has_frame(&screen->fb);
+    sc_mutex_unlock(&screen->mutex);
+    if (!pending) {
+        return true;
+    }
 
     if (screen->paused) {
         if (!screen->resume_frame) {
@@ -1190,7 +1260,9 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             return;
         }
         case SC_EVENT_NEW_FRAME: {
+            screen->resize_watch_busy = true;
             bool ok = sc_screen_update_frame(screen);
+            screen->resize_watch_busy = false;
             if (!ok) {
                 LOGE("Frame update failed\n");
             }

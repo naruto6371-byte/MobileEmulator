@@ -14,6 +14,7 @@
 # include <windows.h>
 #endif
 
+#include "adb/adb.h"
 #include "audio_player.h"
 #include "controller.h"
 #include "decoder.h"
@@ -117,11 +118,60 @@ sdl_configure_ctrl_c_windows(void) {
 }
 #endif // _WIN32
 
+// This worker borrows the session's initialized ADB executable. It must be
+// joined before sc_server_destroy(). No ADB polling on the UI/render thread.
+struct sc_usb_preference_monitor {
+    struct sc_intr intr;
+    sc_thread thread;
+    const char *identity;
+};
+
+static int
+sc_usb_preference_run(void *userdata) {
+    struct sc_usb_preference_monitor *m = userdata;
+    while (!sc_intr_is_interrupted(&m->intr)) {
+        struct sc_vec_adb_devices devices = SC_VECTOR_INITIALIZER;
+        bool found = false;
+        if (sc_adb_list_devices(&m->intr, SC_ADB_SILENT, &devices)) {
+            for (size_t i = 0; i < devices.size; ++i) {
+                const struct sc_adb_device *d = &devices.data[i];
+                if (sc_intr_is_interrupted(&m->intr)) {
+                    break;
+                }
+                if (sc_adb_device_get_type(d->serial) != SC_ADB_DEVICE_TYPE_USB
+                        || strcmp(d->state, "device")) {
+                    continue;
+                }
+                char *id = sc_adb_getprop(&m->intr, d->serial, "ro.serialno",
+                                          SC_ADB_SILENT);
+                found = id && !strcmp(id, m->identity);
+                free(id);
+                if (found) {
+                    break;
+                }
+            }
+        }
+        sc_adb_devices_destroy(&devices);
+        if (found && !sc_intr_is_interrupted(&m->intr)
+                && sc_push_event(SC_EVENT_SWITCH_USB)) {
+            break;
+        }
+        // Two-second polling, with short slices for prompt shutdown.
+        for (unsigned i = 0; i < 20 && !sc_intr_is_interrupted(&m->intr); ++i) {
+            SDL_Delay(100);
+        }
+    }
+    return 0;
+}
+
 static enum scrcpy_exit_code
 event_loop(struct scrcpy *s, bool has_screen) {
     SDL_Event event;
     while (SDL_WaitEvent(&event)) {
         switch (event.type) {
+            case SC_EVENT_SWITCH_USB:
+                LOGI("USB-first: authorized USB transport available");
+                return SCRCPY_EXIT_SWITCH_USB;
             case SC_EVENT_DEVICE_DISCONNECTED:
                 LOGW("Device disconnected");
                 if (has_screen) {
@@ -450,6 +500,7 @@ scrcpy(struct scrcpy_options *options) {
         .min_size_alignment = options->min_size_alignment,
         .max_size = options->max_size,
         .video_bit_rate = options->video_bit_rate,
+        .adaptive_video_bit_rate_max = options->adaptive_video_bit_rate_max,
         .audio_bit_rate = options->audio_bit_rate,
         .max_fps = options->max_fps,
         .angle = options->angle,
@@ -599,6 +650,9 @@ scrcpy(struct scrcpy_options *options) {
         file_pusher_initialized = true;
     }
 
+    const char *latency_env = getenv("SCRCPY_LATENCY_STATS");
+    bool latency_stats = options->window && options->video_playback
+                      && latency_env && !strcmp(latency_env, "1");
     bool has_video_buffer = options->video_buffer;
 #ifdef HAVE_V4L2
     has_video_buffer |= options->v4l2_buffer;
@@ -608,8 +662,8 @@ scrcpy(struct scrcpy_options *options) {
         static const struct sc_demuxer_callbacks video_demuxer_cbs = {
             .on_ended = sc_video_demuxer_on_ended,
         };
-        // If a video buffer is present, then the recv date must be set
-        bool set_recv_date = has_video_buffer;
+        // A video buffer or latency diagnostics requires the receive date.
+        bool set_recv_date = has_video_buffer || latency_stats;
         sc_demuxer_init(&s->video_demuxer, "video", s->server.video_socket,
                         set_recv_date, &video_demuxer_cbs, NULL);
     }
@@ -822,6 +876,7 @@ aoa_complete:
     if (options->window) {
         struct sc_screen_params screen_params = {
             .video = options->video_playback,
+            .latency_stats = latency_stats,
             .camera = options->video_source == SC_VIDEO_SOURCE_CAMERA,
             .flex_display = options->flex_display,
             .controller = controller,
@@ -872,7 +927,7 @@ aoa_complete:
 
         // If a video buffer is present, then the recv date must be forwarded
         // from the AVPacket to the AVFrame
-        bool copy_opaque = has_video_buffer;
+        bool copy_opaque = has_video_buffer || latency_stats;
         if (!sc_decoder_init(&s->video_decoder, "video", &s->hwdec, copy_opaque,
                              &decoder_cbs, NULL)) {
             goto end;
@@ -1043,7 +1098,52 @@ aoa_complete:
         }
     }
 
+    struct sc_usb_preference_monitor monitor;
+    bool monitor_started = false;
+    if (options->performance_reconnect && options->performance_identity
+            && options->serial && sc_adb_device_get_type(options->serial)
+                                  == SC_ADB_DEVICE_TYPE_TCPIP) {
+        monitor.identity = options->performance_identity;
+        if (sc_intr_init(&monitor.intr)) {
+            monitor_started = sc_thread_create(&monitor.thread,
+                sc_usb_preference_run, "usb-preference", &monitor);
+            if (!monitor_started) {
+                sc_intr_destroy(&monitor.intr);
+            }
+        }
+        if (!monitor_started) {
+            LOGW("USB-first: could not start USB preference monitor");
+        }
+    }
     ret = event_loop(s, options->window);
+    if (monitor_started) {
+        sc_intr_interrupt(&monitor.intr);
+        sc_thread_join(&monitor.thread, NULL);
+        sc_intr_destroy(&monitor.intr);
+    }
+    if (options->performance_reconnect && screen_initialized
+            && s->screen.window_shown
+            && (ret == SCRCPY_EXIT_DISCONNECTED
+                || ret == SCRCPY_EXIT_SWITCH_USB)) {
+        SDL_Window *window = s->screen.window;
+        SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+        options->fullscreen = !!(flags & SDL_WINDOW_FULLSCREEN);
+        if (!(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED
+                        | SDL_WINDOW_MINIMIZED))) {
+            int x, y, w, h;
+            if (SDL_GetWindowPosition(window, &x, &y)
+                    && x > INT16_MIN && x <= INT16_MAX
+                    && y > INT16_MIN && y <= INT16_MAX) {
+                options->window_x = x;
+                options->window_y = y;
+            }
+            if (SDL_GetWindowSize(window, &w, &h)
+                    && w > 0 && w <= UINT16_MAX && h > 0 && h <= UINT16_MAX) {
+                options->window_width = w;
+                options->window_height = h;
+            }
+        }
+    }
 
     // Reject all new runnables, and execute the pending ones now
     // (they could access memory that will be cleaned up below)

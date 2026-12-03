@@ -46,17 +46,13 @@ find_transport(const char *identity, bool usb, char **out_identity, bool *ambigu
     if (started && !usb) {
         sc_adb_mdns_connect(&intr, identity, SC_ADB_SILENT);
     }
+    char *selected_id = NULL;
     if (started && sc_adb_list_devices(&intr, SC_ADB_SILENT, &devices)) {
         for (size_t i = 0; i < devices.size; ++i) {
             struct sc_adb_device *d = &devices.data[i];
             enum sc_adb_device_type type = sc_adb_device_get_type(d->serial);
             if (type != (usb ? SC_ADB_DEVICE_TYPE_USB : SC_ADB_DEVICE_TYPE_TCPIP)
                     || strcmp(d->state, "device")) {
-                continue;
-            }
-            // At startup require a TLS service name. During reconnect,
-            // IP:port aliases are accepted only after hardware ID verification.
-            if (!usb && !identity && !strstr(d->serial, "adb-tls-connect")) {
                 continue;
             }
             char *id = sc_adb_getprop(&intr, d->serial, "ro.serialno",
@@ -66,24 +62,38 @@ find_transport(const char *identity, bool usb, char **out_identity, bool *ambigu
                 free(id);
                 continue;
             }
+            // On a wireless-only start, accept an IP alias only if its
+            // endpoint is advertised by the same device's TLS service.
+            if (!usb && !identity
+                    && !strstr(d->serial, "adb-tls-connect")
+                    && !sc_adb_mdns_matches(&intr, id, d->serial,
+                                            SC_ADB_SILENT)) {
+                free(id);
+                continue;
+            }
             if (result) {
+                if (!usb && !strcmp(selected_id, id)) {
+                    free(id);
+                    continue;
+                }
                 *ambiguous = true;
                 free(result);
                 result = NULL;
-                if (out_identity) {
-                    free(*out_identity);
-                    *out_identity = NULL;
-                }
                 free(id);
-                break; // ambiguous: never guess
+                break;
             }
             result = strdup(d->serial);
-            if (result && out_identity) {
-                *out_identity = id;
-            } else {
+            if (!result) {
                 free(id);
+                break;
             }
+            selected_id = id;
         }
+    }
+    if (result && out_identity) {
+        *out_identity = selected_id;
+    } else {
+        free(selected_id);
     }
     sc_adb_devices_destroy(&devices);
     sc_intr_destroy(&intr);
@@ -118,17 +128,48 @@ run_preferred(struct scrcpy_options *opts) {
         struct scrcpy_options session = *opts;
         session.serial = serial;
         session.performance_reconnect = true;
+        session.performance_identity = identity;
+        bool usb = sc_adb_device_get_type(serial) == SC_ADB_DEVICE_TYPE_USB;
+        // A little more audio jitter tolerance on Wi-Fi; no video buffering.
+        if (!usb && !session.performance_audio_buffer_explicit
+                && session.audio_codec == SC_CODEC_OPUS
+                && session.audio_buffer == SC_TICK_FROM_MS(50)) {
+            session.audio_buffer = SC_TICK_FROM_MS(75);
+        }
+#ifdef _WIN32
+        if (!session.render_driver) {
+            session.render_driver = "direct3d11";
+        }
+#endif
         if (!session.video_bit_rate) {
-            session.video_bit_rate = sc_adb_device_get_type(serial)
-                == SC_ADB_DEVICE_TYPE_USB ? 24000000 : 16000000;
+            const char *adaptive = getenv("SCRCPY_ADAPTIVE_BITRATE");
+            // Do not override custom codec options or explicit bitrates.
+            bool use_adaptive = !usb && session.video
+                && session.video_source == SC_VIDEO_SOURCE_DISPLAY
+                && !session.video_codec_options
+                && (!adaptive || strcmp(adaptive, "0"));
+            session.video_bit_rate = usb ? 24000000
+                                   : use_adaptive ? 12000000 : 16000000;
+            if (use_adaptive) {
+                session.adaptive_video_bit_rate_max = 16000000;
+                LOGI("Experimental Wi-Fi bitrate: 12 Mbit/s initially, "
+                     "up to 16 Mbit/s (SCRCPY_ADAPTIVE_BITRATE=0 to disable)");
+            }
         }
         if (!session.max_fps) {
             session.max_fps = "120";
         }
         ret = scrcpy(&session);
-        if (ret != SCRCPY_EXIT_DISCONNECTED || !identity) {
+        if ((ret != SCRCPY_EXIT_DISCONNECTED
+                && ret != SCRCPY_EXIT_SWITCH_USB) || !identity) {
             break;
         }
+        // Preserve the last windowed geometry, not the renderer itself.
+        opts->window_x = session.window_x;
+        opts->window_y = session.window_y;
+        opts->window_width = session.window_width;
+        opts->window_height = session.window_height;
+        opts->fullscreen = session.fullscreen;
         SDL_Quit();
         sc_main_thread_reset();
         char *next = NULL;
@@ -144,6 +185,7 @@ run_preferred(struct scrcpy_options *opts) {
         }
         if (!next) {
             LOGE("USB-first: reconnect attempts exhausted");
+            ret = SCRCPY_EXIT_DISCONNECTED;
             break;
         }
         free(serial);

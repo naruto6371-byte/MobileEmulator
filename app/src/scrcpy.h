@@ -14,6 +14,9 @@ enum scrcpy_exit_code {
 
     // Device was disconnected while running
     SCRCPY_EXIT_DISCONNECTED,
+
+    // Internal request to reopen on the preferred USB transport
+    SCRCPY_EXIT_SWITCH_USB,
 };
 
 enum scrcpy_exit_code

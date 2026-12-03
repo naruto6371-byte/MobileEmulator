@@ -149,6 +149,33 @@ static void test_parse_shortcut_mods(void) {
     assert(!ok);
 }
 
+static void test_monitor_resolution_default(void) {
+    struct scrcpy_cli_args normal = {.opts = scrcpy_options_default};
+    char *argv_normal[] = {"scrcpy"};
+    assert(scrcpy_parse_args(&normal, ARRAY_LEN(argv_normal), argv_normal));
+    assert(normal.opts.max_size == 2560);
+
+    struct scrcpy_cli_args wifi = {.opts = scrcpy_options_default};
+    char *argv_wifi[] = {"scrcpy", "--select-tcpip"};
+    assert(scrcpy_parse_args(&wifi, ARRAY_LEN(argv_wifi), argv_wifi));
+    assert(wifi.opts.max_size == 2560);
+
+    struct scrcpy_cli_args usb = {.opts = scrcpy_options_default};
+    char *argv_usb[] = {"scrcpy", "--select-usb"};
+    assert(scrcpy_parse_args(&usb, ARRAY_LEN(argv_usb), argv_usb));
+    assert(usb.opts.max_size == 2560);
+
+    struct scrcpy_cli_args native = {.opts = scrcpy_options_default};
+    char *argv_native[] = {"scrcpy", "--max-size=0"};
+    assert(scrcpy_parse_args(&native, ARRAY_LEN(argv_native), argv_native));
+    assert(native.opts.max_size == 0);
+
+    struct scrcpy_cli_args record = {.opts = scrcpy_options_default};
+    char *argv_record[] = {"scrcpy", "--record=file.mkv"};
+    assert(scrcpy_parse_args(&record, ARRAY_LEN(argv_record), argv_record));
+    assert(record.opts.max_size == 0);
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -158,5 +185,6 @@ int main(int argc, char *argv[]) {
     test_options();
     test_options2();
     test_parse_shortcut_mods();
+    test_monitor_resolution_default();
     return 0;
 }

@@ -52,6 +52,11 @@ struct sc_screen {
     struct sc_input_manager im;
     struct sc_mouse_capture mc; // only used in mouse relative mode
     struct sc_fps_counter fps_counter;
+    // Optional diagnostic; only touched by the render/main thread.
+    bool latency_stats;
+    unsigned latency_samples;
+    sc_tick latency_sum;
+    sc_tick latency_max;
 
     struct sc_mutex mutex;
     struct sc_frame_buffer fb; // protected by mutex
@@ -89,6 +94,8 @@ struct sc_screen {
     // rectangle of the content (excluding black borders)
     struct SDL_FRect rect;
     bool window_shown;
+    bool resize_watch_installed;
+    bool resize_watch_busy;
 
     // only accessed from the thread calling sc_frame_sink_ops functions
     struct sc_stream_session current_session;
@@ -115,6 +122,7 @@ struct sc_screen {
 
 struct sc_screen_params {
     bool video;
+    bool latency_stats;
     bool camera;
     bool flex_display;
 

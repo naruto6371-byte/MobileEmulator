@@ -17,6 +17,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Surface;
@@ -41,6 +42,7 @@ public class SurfaceEncoder implements AsyncProcessor {
     private final String encoderName;
     private final List<CodecOption> codecOptions;
     private final int videoBitRate;
+    private final int adaptiveVideoBitRateMax;
     private final int maxSize;
     private final float maxFps;
     private final boolean downsizeOnError;
@@ -61,6 +63,7 @@ public class SurfaceEncoder implements AsyncProcessor {
         this.capture = capture;
         this.streamer = streamer;
         this.videoBitRate = options.getVideoBitRate();
+        this.adaptiveVideoBitRateMax = options.getAdaptiveVideoBitRateMax();
         this.maxSize = options.getMaxSize();
         this.maxFps = options.getMaxFps();
         this.codecOptions = options.getVideoCodecOptions();
@@ -252,8 +255,14 @@ public class SurfaceEncoder implements AsyncProcessor {
     private void encode(MediaCodec codec, Streamer streamer) throws IOException {
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
 
+        AdaptiveBitrate adaptive = null;
+        if (adaptiveVideoBitRateMax >= videoBitRate && videoBitRate > 0) {
+            adaptive = new AdaptiveBitrate(videoBitRate, adaptiveVideoBitRateMax);
+        }
+
         boolean eos;
         do {
+            int nextBitrate = 0;
             int outputBufferId = codec.dequeueOutputBuffer(bufferInfo, -1);
             try {
                 eos = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
@@ -267,11 +276,32 @@ public class SurfaceEncoder implements AsyncProcessor {
                     }
 
                     ByteBuffer codecBuffer = codec.getOutputBuffer(outputBufferId);
-                    streamer.writePacket(codecBuffer, bufferInfo);
+                    if (adaptive != null && !isConfig && !eos) {
+                        long before = System.nanoTime();
+                        streamer.writePacket(codecBuffer, bufferInfo);
+                        long after = System.nanoTime();
+                        nextBitrate = adaptive.observe(after, after - before, bufferInfo.size);
+                    } else {
+                        streamer.writePacket(codecBuffer, bufferInfo);
+                    }
                 }
             } finally {
                 if (outputBufferId >= 0) {
                     codec.releaseOutputBuffer(outputBufferId, false);
+                }
+            }
+            // Do not hold a codec output buffer while updating encoder settings.
+            if (nextBitrate != 0) {
+                try {
+                    Bundle parameters = new Bundle();
+                    parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, nextBitrate);
+                    codec.setParameters(parameters);
+                    Ln.i("Adaptive video bitrate: " + nextBitrate + " bit/s");
+                } catch (RuntimeException e) {
+                    // Some vendor encoders do not support runtime bitrate changes.
+                    // Keep the last accepted setting, without interrupting capture.
+                    Ln.w("Adaptive bitrate disabled for this encoder session: " + e);
+                    adaptive = null;
                 }
             }
         } while (!eos);

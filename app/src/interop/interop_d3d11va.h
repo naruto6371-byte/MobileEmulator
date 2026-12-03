@@ -16,12 +16,14 @@ struct sc_interop_d3d11va {
 
     SDL_Renderer *renderer; // owned by the screen
     ID3D11DeviceContext *device_ctx;
+    ID3D11Resource *texture_resource; // owned COM reference; released on reset
 
     // Only valid if interop.texture != NULL
     // The decoder surfaces may be larger than the frame for alignment purposes:
     // the texture has their size to receive a whole copy, and only the frame
     // area is rendered
     struct sc_size texture_size;
+    SDL_Colorspace texture_colorspace;
 };
 
 struct sc_interop_d3d11va *

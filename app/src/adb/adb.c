@@ -184,7 +184,11 @@ static bool
 process_check_success_intr(struct sc_intr *intr, sc_pid pid, const char *name,
                            unsigned flags) {
     if (intr && !sc_intr_set_process(intr, pid)) {
-        // Already interrupted
+        // A caller may have launched the subprocess just as shutdown began.
+        if (pid != SC_PROCESS_NONE) {
+            sc_process_terminate(pid);
+            sc_process_close(pid);
+        }
         return false;
     }
 
@@ -411,9 +415,9 @@ sc_adb_connect(struct sc_intr *intr, const char *ip_port, unsigned flags) {
 }
 
 // Discover only TLS connect services, never pairing or legacy services.
-bool
-sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
-                    unsigned flags) {
+static bool
+sc_adb_mdns_query(struct sc_intr *intr, const char *identity,
+                  const char *match_endpoint, unsigned flags) {
     const char *const argv[] = SC_ADB_COMMAND("mdns", "services");
     sc_pipe pout;
     sc_pid pid = sc_adb_execute_p(argv, flags, &pout);
@@ -440,7 +444,11 @@ sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
                 && !strncmp(name, "adb-", 4)
                 && (!identity || (!strncmp(name + 4, identity, strlen(identity))
                     && name[4 + strlen(identity)] == '-'))) {
-            if (sc_adb_connect(intr, endpoint, flags)) {
+            if (match_endpoint) {
+                if (!strcmp(match_endpoint, endpoint)) {
+                    return true;
+                }
+            } else if (sc_adb_connect(intr, endpoint, flags)) {
                 connected = true;
             }
         }
@@ -448,6 +456,18 @@ sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
         line = end + 1;
     }
     return connected;
+}
+
+bool
+sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
+                    unsigned flags) {
+    return sc_adb_mdns_query(intr, identity, NULL, flags);
+}
+
+bool
+sc_adb_mdns_matches(struct sc_intr *intr, const char *identity,
+                    const char *endpoint, unsigned flags) {
+    return sc_adb_mdns_query(intr, identity, endpoint, flags);
 }
 
 bool

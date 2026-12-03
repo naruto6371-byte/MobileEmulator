@@ -93,6 +93,10 @@ bool
 sc_adb_mdns_connect(struct sc_intr *intr, const char *identity,
                     unsigned flags);
 
+bool
+sc_adb_mdns_matches(struct sc_intr *intr, const char *identity,
+                    const char *endpoint, unsigned flags);
+
 /**
  * Execute `adb disconnect [<ip_port>]`
  *

@@ -1,6 +1,8 @@
 #include "hwdec.h"
 
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <libavutil/error.h>
 #include <libavutil/pixdesc.h>
@@ -10,6 +12,7 @@
 # define INITGUID
 # define COBJMACROS
 # include <d3d11.h>
+# include <dxgi.h>
 # include <libavutil/hwcontext_d3d11va.h>
 #endif
 
@@ -45,6 +48,31 @@ sc_hwdec_init_d3d11va(struct sc_hwdec *hwdec, SDL_Renderer *renderer) {
     }
     ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
     ID3D10Multithread_Release(multithread);
+
+    // Optional: limit the device presentation queue, without altering images.
+    // Do not fail hardware decoding if the driver rejects this hint.
+    const char *low_latency = getenv("SCRCPY_DXGI_LOW_LATENCY");
+    if (low_latency && !strcmp(low_latency, "1")) {
+        IDXGIDevice1 *dxgi = NULL;
+        // Local IID avoids requiring an additional import library.
+        static const GUID iid_dxgi_device1 = {
+            0x77db970f, 0x6276, 0x48ba,
+            {0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}
+        };
+        hr = ID3D11Device_QueryInterface(device, &iid_dxgi_device1,
+                                         (void **) &dxgi);
+        if (SUCCEEDED(hr)) {
+            hr = IDXGIDevice1_SetMaximumFrameLatency(dxgi, 1);
+            IDXGIDevice1_Release(dxgi);
+            if (SUCCEEDED(hr)) {
+                LOGI("Experimental DXGI maximum frame latency: 1");
+            } else {
+                LOGW("DXGI frame latency hint rejected");
+            }
+        } else {
+            LOGW("DXGI frame latency hint unavailable");
+        }
+    }
 
     AVBufferRef *hw_device_ctx =
         av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);

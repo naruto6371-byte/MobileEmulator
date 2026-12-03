@@ -43,6 +43,7 @@ struct sc_server_params {
     uint16_t max_size;
     uint8_t min_size_alignment;
     uint32_t video_bit_rate;
+    uint32_t adaptive_video_bit_rate_max;
     uint32_t audio_bit_rate;
     const char *max_fps; // float to be parsed by the server
     const char *angle; // float to be parsed by the server
